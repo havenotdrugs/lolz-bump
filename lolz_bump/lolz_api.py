@@ -20,6 +20,22 @@ class BumpResult:
     error_message: str | None
 
 
+async def get_me(
+    session: aiohttp.ClientSession,
+    token: str,
+    timeout_seconds: float = DEFAULT_API_TIMEOUT_SECONDS,
+) -> dict[str, Any] | None:
+    url = f"{API_BASE}/users/me"
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    try:
+        async with session.get(url, headers=headers, timeout=timeout_seconds) as response:
+            if response.status >= 400:
+                return None
+            return await response.json()
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        return None
+
+
 async def get_thread(
     session: aiohttp.ClientSession,
     token: str,

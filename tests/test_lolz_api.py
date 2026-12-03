@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from lolz_bump.lolz_api import BumpResult, bump_thread, get_thread
+from lolz_bump.lolz_api import BumpResult, bump_thread, get_me, get_thread
 
 
 class FakeResponse:
@@ -109,3 +109,20 @@ async def test_get_thread_checks_access_without_bumping() -> None:
     assert result.success is True
     assert result.status_code == 200
     assert session.calls[0][0][0].endswith("/threads/42")
+
+
+@pytest.mark.asyncio
+async def test_get_me_returns_user_payload() -> None:
+    session = FakeSession([FakeResponse(200, body={"user": {"user_id": 1}})])
+
+    payload = await get_me(session=session, token="token")
+
+    assert payload == {"user": {"user_id": 1}}
+    assert session.calls[0][0][0].endswith("/users/me")
+
+
+@pytest.mark.asyncio
+async def test_get_me_returns_none_on_http_error() -> None:
+    session = FakeSession([FakeResponse(403)])
+
+    assert await get_me(session=session, token="token") is None

@@ -22,6 +22,32 @@ class FakeSecrets:
         return "plain-token"
 
 
+class TokenDatabase:
+    def get_encrypted_lolz_token(self) -> str:
+        return "encrypted-token"
+
+
+class FakeMeSession:
+    status = 200
+
+    def __init__(self, body: dict) -> None:
+        self.body = body
+        self.url: str | None = None
+
+    def get(self, url: str, **kwargs: object) -> "FakeMeSession":
+        self.url = url
+        return self
+
+    async def __aenter__(self) -> "FakeMeSession":
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> bool:
+        return False
+
+    async def json(self) -> dict:
+        return self.body
+
+
 @pytest.mark.asyncio
 async def test_bump_callbacks_read_token_off_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
     loop_thread = threading.get_ident()
@@ -43,6 +69,20 @@ async def test_bump_callbacks_read_token_off_event_loop(monkeypatch: pytest.Monk
     assert check_result.success is True
     assert db.call_threads
     assert all(thread != loop_thread for thread in db.call_threads)
+
+
+@pytest.mark.asyncio
+async def test_fetch_group_info_maps_user_groups() -> None:
+    session = FakeMeSession(
+        {"user": {"user_groups": [{"user_group_title_en": "Local"}, {"user_group_title_en": "Uniq"}]}}
+    )
+
+    limits = await app.fetch_group_info(TokenDatabase(), FakeSecrets(), session)
+
+    assert limits.interval_minutes == 720
+    assert limits.thread_limit == 5
+    assert limits.group_titles == ("Local", "Uniq")
+    assert session.url.endswith("/users/me")
 
 
 def test_parse_admin_ids_accepts_comma_separated_positive_ids() -> None:

@@ -43,10 +43,13 @@ async def execute_window(
         for thread_id in config.important_threads + config.regular_threads
         if config.is_thread_scheduled(thread_id, schedule_time)
     }
+    last_bump_times = await asyncio.to_thread(db.last_attempt_times)
     selected = select_threads_for_window(
         important_threads=config.important_threads,
         regular_threads=config.regular_threads,
         active_thread_ids=active_thread_ids,
+        thread_limit=config.thread_limit,
+        last_bump_times=last_bump_times,
     )
     selected_thread_ids = [planned.thread_id for planned in selected]
     skipped_thread_ids = [

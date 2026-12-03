@@ -99,3 +99,15 @@ def test_attempt_history_is_paginated_with_human_log_fields(tmp_path: Path) -> N
     assert total == 2
     assert items[0]["thread_id"] == 2
     assert db.get_attempt(items[0]["id"])["error_message"] == "forbidden"
+
+
+def test_last_attempt_times_returns_latest_attempt_per_thread(tmp_path: Path) -> None:
+    db = Database(tmp_path / "state.db")
+    db.insert_attempt(BumpAttemptCreate("2026-12-01T06:00:00+03:00", 7, "regular", True, 200, None))
+    db.insert_attempt(BumpAttemptCreate("2026-12-02T06:00:00+03:00", 7, "regular", True, 200, None))
+    db.insert_attempt(BumpAttemptCreate("2026-11-30T06:00:00+03:00", 8, "regular", False, 403, "forbidden"))
+
+    assert db.last_attempt_times() == {
+        7: "2026-12-02T06:00:00+03:00",
+        8: "2026-11-30T06:00:00+03:00",
+    }

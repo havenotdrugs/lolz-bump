@@ -19,6 +19,7 @@ from .service import WindowSummary
 from .settings import (
     DEFAULT_THREAD_DOMAIN,
     SUPPORTED_THREAD_DOMAINS,
+    GroupLimits,
     PostingTemplate,
     SchedulingSettings,
     validate_schedule_times,
@@ -26,6 +27,12 @@ from .settings import (
 
 PAGE_SIZE = 6
 THREAD_PATH_PATTERN = re.compile(r"/threads/([1-9][0-9]*)(?:/.*)?$")
+
+
+class ImportantLimitError(ValueError):
+    def __init__(self, max_important: int) -> None:
+        self.max_important = max_important
+        super().__init__(f"important threads exceed {max_important}")
 
 
 def parse_thread_reference(value: str) -> tuple[int, str]:
@@ -48,13 +55,15 @@ def thread_url(thread_id: int, domain: str) -> str:
 
 class TelegramControl:
     def __init__(self, token: str, admin_ids: set[int], db: Database, secrets: SecretStore,
-                 reload_scheduler: Callable[[], Awaitable[None]], check_thread: Callable[[int], Awaitable[BumpResult]]) -> None:
+                 reload_scheduler: Callable[[], Awaitable[None]], check_thread: Callable[[int], Awaitable[BumpResult]],
+                 group_info: Callable[[], Awaitable[GroupLimits | None]]) -> None:
         self._bot = Bot(token=token)
         self._admins = admin_ids
         self._db = db
         self._secrets = secrets
         self._reload_scheduler = reload_scheduler
         self._check_thread = check_thread
+        self._fetch_group_info = group_info
         self._pending: dict[int, tuple[str, tuple[str, ...]]] = {}
         self._router = Router()
         self._register_handlers()
@@ -167,7 +176,8 @@ class TelegramControl:
                 if not value.strip():
                     raise ValueError("Токен не может быть пустым.")
                 await asyncio.to_thread(self._db.set_encrypted_lolz_token, self._secrets.encrypt(value.strip()))
-                await self._root(user_id, chat_id)
+                notice = await self._apply_group_limits()
+                await self._root(user_id, chat_id, notice=notice)
                 return
             if action == "thread_id":
                 thread_id, thread_domain = parse_thread_reference(value)
@@ -228,19 +238,27 @@ class TelegramControl:
                 await self._template(user_id, chat_id, template_id)
                 return
             settings = await asyncio.to_thread(self._db.get_settings)
-            priority, page = await self._save_thread_schedule(settings, action, context, times)
-            await self._category(user_id, chat_id, priority, page)
+            priority, page, notice = await self._save_thread_schedule(settings, action, context, times)
+            await self._category(user_id, chat_id, priority, page, notice=notice)
+        except ImportantLimitError as exc:
+            await self._show(
+                user_id,
+                chat_id,
+                f"Важных тем не может быть больше {exc.max_important}: хотя бы один слот должен оставаться для обычных тем.",
+                self._back_keyboard(f"category:{context[0]}:{context[1]}"),
+            )
         except (ValueError, TypeError):
             back = "system" if action.startswith("template") else "root"
             await self._show(user_id, chat_id, "Не удалось сохранить значение. Повторите действие.", self._back_keyboard(back))
 
-    async def _root(self, user_id: int, chat_id: int, new_message: bool = False) -> None:
+    async def _root(self, user_id: int, chat_id: int, new_message: bool = False, notice: str | None = None) -> None:
         builder = InlineKeyboardBuilder()
         builder.button(text="Темы", callback_data="themes")
         builder.button(text="История", callback_data="history:0")
         builder.button(text="Системные настройки", callback_data="system")
         builder.adjust(1)
-        await self._show(user_id, chat_id, "Главное меню", builder.as_markup(), new_message=new_message)
+        text = "Главное меню" if notice is None else f"Главное меню\n\n{notice}"
+        await self._show(user_id, chat_id, text, builder.as_markup(), new_message=new_message)
 
     async def _themes(self, user_id: int, chat_id: int) -> None:
         builder = InlineKeyboardBuilder()
@@ -250,10 +268,12 @@ class TelegramControl:
         builder.adjust(1)
         await self._show(user_id, chat_id, "Темы", builder.as_markup())
 
-    async def _category(self, user_id: int, chat_id: int, priority: str, page: int) -> None:
+    async def _category(self, user_id: int, chat_id: int, priority: str, page: int, notice: str | None = None) -> None:
         settings = await asyncio.to_thread(self._db.get_settings)
         items = settings.important_threads if priority == "important" else settings.regular_threads
         title = "Важные темы" if priority == "important" else "Обычные темы"
+        if notice is not None:
+            title = f"{notice}\n\n{title}"
         builder = InlineKeyboardBuilder()
         builder.button(text="Добавить тему", callback_data=f"add:{priority}:{page}")
         for thread_id in items[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]:
@@ -416,10 +436,12 @@ class TelegramControl:
         action: str,
         context: tuple[str, ...],
         times: list[str],
-    ) -> tuple[str, int]:
+    ) -> tuple[str, int, str | None]:
         if action == "new_schedule":
             priority, page, thread_id_raw, thread_domain = context
             thread_id = int(thread_id_raw)
+            if priority == "important" and settings.thread_limit is not None and len(settings.important_threads) >= settings.thread_limit - 1:
+                raise ImportantLimitError(settings.thread_limit - 1)
             changes = {"important_threads": settings.important_threads + [thread_id]} if priority == "important" else {"regular_threads": settings.regular_threads + [thread_id]}
             domains = dict(settings.thread_domains)
             domains[thread_id] = thread_domain
@@ -428,11 +450,47 @@ class TelegramControl:
             priority, thread_id_raw, page = context
             thread_id = int(thread_id_raw)
             changes = {}
+        times, notice = self._fit_schedule_interval(settings, times)
         overrides = dict(settings.thread_schedule_overrides)
         overrides[thread_id] = list(times)
         changes["thread_schedule_overrides"] = overrides
         await self._save_settings(settings, **changes)
-        return priority, int(page)
+        return priority, int(page), notice
+
+    def _fit_schedule_interval(self, settings: SchedulingSettings, times: list[str]) -> tuple[list[str], str | None]:
+        interval = settings.bump_interval_minutes
+        if interval is None or len(times) < 2:
+            return times, None
+        minutes = [int(item[:2]) * 60 + int(item[3:]) for item in times]
+        gaps = [(minutes[(index + 1) % len(minutes)] - minutes[index]) % 1440 for index in range(len(minutes))]
+        if min(gaps) >= interval:
+            return times, None
+        fitted = [minutes[0]]
+        while fitted[-1] + interval < 1440:
+            fitted.append(fitted[-1] + interval)
+        corrected = [f"{value // 60:02d}:{value % 60:02d}" for value in fitted]
+        return corrected, (
+            f"Интервал графика меньше доступного ({interval // 60} ч). "
+            f"График скорректирован: {', '.join(corrected)}."
+        )
+
+    async def _apply_group_limits(self) -> str:
+        limits = await self._fetch_group_info()
+        if limits is None or (limits.interval_minutes is None and limits.thread_limit is None):
+            return "Токен сохранён, но группу определить не удалось — лимиты не применены."
+        settings = await asyncio.to_thread(self._db.get_settings)
+        await self._save_settings(
+            settings,
+            reload_scheduler=False,
+            bump_interval_minutes=limits.interval_minutes,
+            thread_limit=limits.thread_limit,
+        )
+        parts = []
+        if limits.interval_minutes is not None:
+            parts.append(f"поднятие раз в {limits.interval_minutes // 60} ч")
+        if limits.thread_limit is not None:
+            parts.append(f"до {limits.thread_limit} тем за окно")
+        return f"Токен сохранён.\nГруппы: {', '.join(limits.group_titles)}.\nЛимиты: {', '.join(parts)}."
 
     async def _apply_template(self, user_id: int, chat_id: int, template_id: int) -> None:
         pending = self._pending.pop(user_id, None)
@@ -445,8 +503,8 @@ class TelegramControl:
             self._pending[user_id] = pending
             await self._template_choices(user_id, chat_id, 0)
             return
-        priority, page = await self._save_thread_schedule(settings, pending[0], pending[1], template.schedule_times)
-        await self._category(user_id, chat_id, priority, page)
+        priority, page, notice = await self._save_thread_schedule(settings, pending[0], pending[1], template.schedule_times)
+        await self._category(user_id, chat_id, priority, page, notice=notice)
 
     def _pagination(self, builder: InlineKeyboardBuilder, page: int, total: int, prefix: str) -> None:
         if page > 0:

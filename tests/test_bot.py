@@ -15,18 +15,25 @@ from aiogram.types import CallbackQuery, Chat, Message, Update, User
 from lolz_bump.bot import TelegramControl, parse_thread_reference
 from lolz_bump.lolz_api import BumpResult
 from lolz_bump.service import WindowSummary
-from lolz_bump.settings import PostingTemplate, SchedulingSettings
+from lolz_bump.settings import GroupLimits, PostingTemplate, SchedulingSettings
 
 
 class FakeDatabase:
     def __init__(self, settings: SchedulingSettings | None = None) -> None:
         self.settings = settings or SchedulingSettings()
+        self.encrypted_token: str | None = None
 
     def get_settings(self) -> SchedulingSettings:
         return self.settings
 
     def save_settings(self, settings: SchedulingSettings) -> None:
         self.settings = settings
+
+    def set_encrypted_lolz_token(self, value: str) -> None:
+        self.encrypted_token = value
+
+    def get_encrypted_lolz_token(self) -> str | None:
+        return self.encrypted_token
 
 
 class ThreadRecordingDatabase:
@@ -83,6 +90,10 @@ class FakeSecrets:
 
 async def _reload_noop() -> None:
     pass
+
+
+async def _group_info_none() -> None:
+    return None
 
 
 class LocalBotSession(BaseSession):
@@ -291,6 +302,7 @@ async def test_callback_flow_applies_template_to_existing_thread() -> None:
         secrets=object(),
         reload_scheduler=_reload_noop,
         check_thread=_successful_check,
+        group_info=_group_info_none,
     )
     await control._bot.session.close()
     control._bot.session = LocalBotSession()
@@ -361,6 +373,7 @@ async def test_start_sends_new_dashboard_and_following_callback_edits_it(token_c
         secrets=object(),
         reload_scheduler=_reload_noop,
         check_thread=_successful_check,
+        group_info=_group_info_none,
     )
     await control._bot.session.close()
     session = RecordingBotSession()
@@ -429,6 +442,7 @@ async def test_message_handler_passes_url_to_thread_input() -> None:
         secrets=object(),
         reload_scheduler=_reload_noop,
         check_thread=_successful_check,
+        group_info=_group_info_none,
     )
     await control._bot.session.close()
     control._bot.session = LocalBotSession()
@@ -474,6 +488,7 @@ async def test_database_access_runs_off_event_loop() -> None:
         secrets=FakeSecrets(),
         reload_scheduler=_reload_noop,
         check_thread=_successful_check,
+        group_info=_group_info_none,
     )
     await control._bot.session.close()
     control._bot.session = RecordingBotSession()
@@ -532,3 +547,89 @@ async def test_database_access_runs_off_event_loop() -> None:
 
     assert db.call_threads
     assert all(thread != loop_thread for thread in db.call_threads)
+
+
+async def test_token_input_fetches_group_limits_and_reports_them() -> None:
+    control = object.__new__(TelegramControl)
+    control._db = FakeDatabase()
+    control._pending = {}
+    control._secrets = FakeSecrets()
+    control._reload_scheduler = _reload_noop
+    shown: list[str] = []
+
+    async def show(user_id: int, chat_id: int, text: str, keyboard: object, new_message: bool = False) -> None:
+        shown.append(text)
+
+    control._show = show
+
+    async def fetch_group_info() -> GroupLimits:
+        return GroupLimits(interval_minutes=720, thread_limit=5, group_titles=("Uniq",))
+
+    control._fetch_group_info = fetch_group_info
+
+    await control._input(1, 1, ("token", ()), "lolz-token")
+
+    assert control._db.settings.bump_interval_minutes == 720
+    assert control._db.settings.thread_limit == 5
+    assert "Группы: Uniq" in shown[-1]
+    assert "раз в 12 ч" in shown[-1]
+    assert "до 5 тем за окно" in shown[-1]
+
+
+async def test_important_thread_is_rejected_when_no_slot_remains() -> None:
+    control = object.__new__(TelegramControl)
+    control._db = FakeDatabase(SchedulingSettings(important_threads=[1, 2, 3, 4], thread_limit=5))
+    control._pending = {}
+    control._reload_scheduler = _reload_noop
+    shown: list[str] = []
+
+    async def show(user_id: int, chat_id: int, text: str, keyboard: object, new_message: bool = False) -> None:
+        shown.append(text)
+
+    control._show = show
+
+    await control._input(1, 1, ("new_schedule", ("important", "0", "42", "lolz.live")), "06:00")
+
+    assert control._db.settings.important_threads == [1, 2, 3, 4]
+    assert "не может быть больше 4" in shown[-1]
+
+
+async def test_schedule_narrower_than_group_interval_is_corrected_with_notice() -> None:
+    control = object.__new__(TelegramControl)
+    control._db = FakeDatabase(
+        SchedulingSettings(regular_threads=[42], thread_domains={42: "lolz.live"}, bump_interval_minutes=720)
+    )
+    control._pending = {}
+    control._reload_scheduler = _reload_noop
+    shown: list[str] = []
+
+    async def show(user_id: int, chat_id: int, text: str, keyboard: object, new_message: bool = False) -> None:
+        shown.append(text)
+
+    control._show = show
+
+    await control._input(1, 1, ("schedule", ("regular", "42", "0")), "06:00\n12:00")
+
+    assert control._db.settings.thread_schedule_overrides == {42: ["06:00", "18:00"]}
+    assert "скорректирован" in shown[-1]
+    assert "06:00, 18:00" in shown[-1]
+
+
+async def test_schedule_within_group_interval_is_saved_as_entered() -> None:
+    control = object.__new__(TelegramControl)
+    control._db = FakeDatabase(
+        SchedulingSettings(regular_threads=[42], thread_domains={42: "lolz.live"}, bump_interval_minutes=720)
+    )
+    control._pending = {}
+    control._reload_scheduler = _reload_noop
+    shown: list[str] = []
+
+    async def show(user_id: int, chat_id: int, text: str, keyboard: object, new_message: bool = False) -> None:
+        shown.append(text)
+
+    control._show = show
+
+    await control._input(1, 1, ("schedule", ("regular", "42", "0")), "06:00\n18:00")
+
+    assert control._db.settings.thread_schedule_overrides == {42: ["06:00", "18:00"]}
+    assert "скорректирован" not in shown[-1]

@@ -1,6 +1,6 @@
 import pytest
 
-from lolz_bump.settings import PostingTemplate, SchedulingSettings
+from lolz_bump.settings import PostingTemplate, SchedulingSettings, group_limits_from_titles
 
 
 def test_empty_settings_are_valid_until_an_admin_configures_the_bot() -> None:
@@ -49,3 +49,27 @@ def test_settings_rejects_duplicate_posting_template_names_and_ids() -> None:
                 PostingTemplate(id=1, name="Второй", schedule_times=["12:00"]),
             ]
         )
+
+
+def test_group_limits_take_fastest_interval_and_largest_limit() -> None:
+    limits = group_limits_from_titles(["Local", "Resident", "Uniq"])
+
+    assert limits.interval_minutes == 720
+    assert limits.thread_limit == 5
+    assert limits.group_titles == ("Local", "Resident", "Uniq")
+
+
+def test_group_limits_ignore_unknown_groups() -> None:
+    limits = group_limits_from_titles(["Curator", "Registered"])
+
+    assert limits.interval_minutes == 4320
+    assert limits.thread_limit == 5
+    assert limits.group_titles == ("Registered",)
+
+
+def test_group_limits_are_empty_without_known_groups() -> None:
+    limits = group_limits_from_titles(["Curator"])
+
+    assert limits.interval_minutes is None
+    assert limits.thread_limit is None
+    assert limits.group_titles == ()

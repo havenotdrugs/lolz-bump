@@ -1,11 +1,53 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 DEFAULT_THREAD_DOMAIN = "lolz.live"
 SUPPORTED_THREAD_DOMAINS = frozenset({DEFAULT_THREAD_DOMAIN, "zelenka.guru"})
+
+GROUP_BUMP_RULES = {
+    "newbie": (4320, 5),
+    "registered": (4320, 5),
+    "local": (2880, 5),
+    "resident": (2160, 5),
+    "expert": (1080, 5),
+    "guru": (1080, 8),
+    "artificial intelligence": (720, 10),
+    "uniq": (720, 5),
+    "legend": (720, None),
+    "supreme": (1440, None),
+    "seller on the forum": (1080, None),
+}
+
+
+@dataclass(frozen=True)
+class GroupLimits:
+    interval_minutes: int | None
+    thread_limit: int | None
+    group_titles: tuple[str, ...]
+
+
+def group_limits_from_titles(titles: list[str]) -> GroupLimits:
+    intervals: list[int] = []
+    limits: list[int] = []
+    matched: list[str] = []
+    for title in titles:
+        rule = GROUP_BUMP_RULES.get(title.strip().lower())
+        if rule is None:
+            continue
+        matched.append(title)
+        if rule[0] is not None:
+            intervals.append(rule[0])
+        if rule[1] is not None:
+            limits.append(rule[1])
+    return GroupLimits(
+        interval_minutes=min(intervals) if intervals else None,
+        thread_limit=max(limits) if limits else None,
+        group_titles=tuple(matched),
+    )
 
 
 def validate_schedule_times(value: list[str], field_name: str) -> list[str]:
@@ -44,6 +86,8 @@ class SchedulingSettings(BaseModel):
     thread_domains: dict[int, str] = Field(default_factory=dict)
     thread_schedule_overrides: dict[int, list[str]] = Field(default_factory=dict)
     posting_templates: list[PostingTemplate] = Field(default_factory=list)
+    bump_interval_minutes: int | None = None
+    thread_limit: int | None = None
 
     @field_validator("important_threads", "regular_threads", mode="before")
     @classmethod

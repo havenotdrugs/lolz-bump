@@ -9,9 +9,10 @@ import aiohttp
 
 from .bot import TelegramControl
 from .db import Database
-from .lolz_api import BumpResult, bump_thread, get_thread
+from .lolz_api import BumpResult, bump_thread, get_me, get_thread
 from .scheduler import SchedulerController
 from .secrets import SecretStore
+from .settings import GroupLimits, group_limits_from_titles
 
 
 def parse_admin_ids(value: str | None) -> set[int]:
@@ -40,6 +41,18 @@ async def check_thread(db: Database, secrets: SecretStore, session: aiohttp.Clie
     return await get_thread(session=session, token=secrets.decrypt(encrypted_token), thread_id=thread_id)
 
 
+async def fetch_group_info(db: Database, secrets: SecretStore, session: aiohttp.ClientSession) -> GroupLimits | None:
+    encrypted_token = await asyncio.to_thread(db.get_encrypted_lolz_token)
+    if encrypted_token is None:
+        return None
+    payload = await get_me(session=session, token=secrets.decrypt(encrypted_token))
+    if payload is None:
+        return None
+    groups = (payload.get("user") or {}).get("user_groups") or []
+    titles = [group.get("user_group_title_en") or "" for group in groups]
+    return group_limits_from_titles(titles)
+
+
 async def run_application() -> None:
     telegram_token = os.getenv("TELEGRAM_BOT_TOKEN")
     if not telegram_token:
@@ -61,6 +74,7 @@ async def run_application() -> None:
             secrets=secrets,
             reload_scheduler=reload_scheduler,
             check_thread=functools.partial(check_thread, db, secrets, session),
+            group_info=functools.partial(fetch_group_info, db, secrets, session),
         )
         controller = SchedulerController(
             db=db,

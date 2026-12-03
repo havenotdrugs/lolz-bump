@@ -89,6 +89,15 @@ class Database:
             )
             session.commit()
 
+    def last_attempt_times(self) -> dict[int, str]:
+        with Session(self._engine) as session:
+            rows = session.execute(
+                select(BumpAttempt.thread_id, func.max(BumpAttempt.window_started_at)).group_by(
+                    BumpAttempt.thread_id
+                )
+            ).all()
+            return {thread_id: last_time for thread_id, last_time in rows}
+
     def list_attempts_page(self, page: int, page_size: int) -> tuple[list[dict[str, object]], int]:
         offset = max(0, page) * page_size
         with Session(self._engine) as session:

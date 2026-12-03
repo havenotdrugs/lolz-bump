@@ -134,3 +134,29 @@ async def test_execute_window_writes_history_off_event_loop(tmp_path: Path) -> N
 
     assert db.call_threads
     assert all(thread != loop_thread for thread in db.call_threads)
+
+
+@pytest.mark.asyncio
+async def test_execute_window_caps_regulars_by_least_recently_bumped(tmp_path: Path) -> None:
+    db = Database(tmp_path / "state.db")
+    config = SchedulingSettings(
+        schedule_times=["06:00"],
+        important_threads=[1],
+        regular_threads=[10, 11, 12],
+        thread_limit=3,
+    )
+    db.insert_attempt(BumpAttemptCreate("2026-12-01T06:00:00+03:00", 10, "regular", True, 200, None))
+    db.insert_attempt(BumpAttemptCreate("2026-12-02T06:00:00+03:00", 12, "regular", True, 200, None))
+
+    async def fake_bump(thread_id: int) -> BumpResult:
+        return BumpResult(True, thread_id, 200, 1, {"ok": True}, None)
+
+    summary = await execute_window(
+        config=config,
+        db=db,
+        bump_func=fake_bump,
+        window_started_at="2026-12-03T06:00:00+03:00",
+        schedule_time="06:00",
+    )
+
+    assert list(summary.selected_thread_ids) == [1, 11, 10]
