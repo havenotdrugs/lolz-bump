@@ -36,18 +36,20 @@ class SchedulerController:
     def jobs(self):
         return self._scheduler.get_jobs()
 
-    def start(self) -> None:
-        self.reload()
+    async def start(self) -> None:
+        await self.reload()
         self._scheduler.start()
-        LOGGER.info("scheduler_started schedule_times=%s", self._db.get_settings().all_schedule_times())
+        settings = await asyncio.to_thread(self._db.get_settings)
+        LOGGER.info("scheduler_started schedule_times=%s", settings.all_schedule_times())
 
     def shutdown(self) -> None:
         if self._scheduler.running:
             self._scheduler.shutdown(wait=False)
 
-    def reload(self) -> None:
+    async def reload(self) -> None:
         self._scheduler.remove_all_jobs()
-        for schedule_time in self._db.get_settings().all_schedule_times():
+        settings = await asyncio.to_thread(self._db.get_settings)
+        for schedule_time in settings.all_schedule_times():
             hour, minute = parse_schedule_specs([schedule_time])[0]
             self._scheduler.add_job(
                 self.run_window,
@@ -69,7 +71,7 @@ class SchedulerController:
             if window_key in self._executed_window_keys:
                 return
             self._executed_window_keys.add(window_key)
-            settings = self._db.get_settings()
+            settings = await asyncio.to_thread(self._db.get_settings)
             try:
                 summary = await execute_window(
                     config=settings,

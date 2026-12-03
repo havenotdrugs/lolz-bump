@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from collections.abc import AsyncGenerator
 from datetime import datetime
 from typing import Any
@@ -13,6 +14,7 @@ from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
 from lolz_bump.bot import TelegramControl, parse_thread_reference
 from lolz_bump.lolz_api import BumpResult
+from lolz_bump.service import WindowSummary
 from lolz_bump.settings import PostingTemplate, SchedulingSettings
 
 
@@ -25,6 +27,62 @@ class FakeDatabase:
 
     def save_settings(self, settings: SchedulingSettings) -> None:
         self.settings = settings
+
+
+class ThreadRecordingDatabase:
+    def __init__(self) -> None:
+        self.settings = SchedulingSettings()
+        self.dashboard: tuple[int, int] | None = None
+        self.encrypted_token: str | None = None
+        self.call_threads: list[int] = []
+
+    def _record(self) -> None:
+        self.call_threads.append(threading.get_ident())
+
+    def get_settings(self) -> SchedulingSettings:
+        self._record()
+        return self.settings
+
+    def save_settings(self, settings: SchedulingSettings) -> None:
+        self._record()
+        self.settings = settings
+
+    def get_encrypted_lolz_token(self) -> str | None:
+        self._record()
+        return self.encrypted_token
+
+    def set_encrypted_lolz_token(self, value: str) -> None:
+        self._record()
+        self.encrypted_token = value
+
+    def list_attempts_page(self, page: int, page_size: int) -> tuple[list[dict[str, object]], int]:
+        self._record()
+        return [], 0
+
+    def get_attempt(self, attempt_id: int) -> dict[str, object] | None:
+        self._record()
+        return None
+
+    def get_dashboard_message(self, user_id: int) -> tuple[int, int] | None:
+        self._record()
+        return self.dashboard
+
+    def set_dashboard_message(self, user_id: int, chat_id: int, message_id: int) -> None:
+        self._record()
+        self.dashboard = (chat_id, message_id)
+
+    def list_dashboard_chats(self, user_ids: list[int]) -> list[tuple[int, int]]:
+        self._record()
+        return []
+
+
+class FakeSecrets:
+    def encrypt(self, value: str) -> str:
+        return f"encrypted:{value}"
+
+
+async def _reload_noop() -> None:
+    pass
 
 
 class LocalBotSession(BaseSession):
@@ -122,7 +180,7 @@ async def test_adding_thread_url_preserves_domain_and_card_shows_it() -> None:
     control = object.__new__(TelegramControl)
     control._db = FakeDatabase()
     control._pending = {}
-    control._reload_scheduler = lambda: None
+    control._reload_scheduler = _reload_noop
     control._check_thread = lambda thread_id: _successful_check(thread_id)
     shown: list[str] = []
 
@@ -149,7 +207,7 @@ async def test_creating_posting_template_from_bot_input_persists_it() -> None:
     control = object.__new__(TelegramControl)
     control._db = FakeDatabase()
     control._pending = {}
-    control._reload_scheduler = lambda: None
+    control._reload_scheduler = _reload_noop
     shown: list[str] = []
 
     async def show(user_id: int, chat_id: int, text: str, keyboard: object) -> None:
@@ -173,7 +231,7 @@ async def test_posting_template_can_be_renamed_edited_and_deleted() -> None:
         )
     )
     control._pending = {}
-    control._reload_scheduler = lambda: None
+    control._reload_scheduler = _reload_noop
 
     async def show(user_id: int, chat_id: int, text: str, keyboard: object) -> None:
         pass
@@ -201,7 +259,7 @@ async def test_applying_posting_template_copies_schedule_to_new_thread() -> None
     control._pending = {
         1: ("new_schedule", ("regular", "0", "9734917", "lolz.live")),
     }
-    control._reload_scheduler = lambda: None
+    control._reload_scheduler = _reload_noop
     shown: list[str] = []
 
     async def show(user_id: int, chat_id: int, text: str, keyboard: object) -> None:
@@ -231,7 +289,7 @@ async def test_callback_flow_applies_template_to_existing_thread() -> None:
             )
         ),
         secrets=object(),
-        reload_scheduler=lambda: None,
+        reload_scheduler=_reload_noop,
         check_thread=_successful_check,
     )
     await control._bot.session.close()
@@ -301,7 +359,7 @@ async def test_start_sends_new_dashboard_and_following_callback_edits_it(token_c
         admin_ids={1},
         db=DashboardDatabase(),
         secrets=object(),
-        reload_scheduler=lambda: None,
+        reload_scheduler=_reload_noop,
         check_thread=_successful_check,
     )
     await control._bot.session.close()
@@ -369,7 +427,7 @@ async def test_message_handler_passes_url_to_thread_input() -> None:
         admin_ids={1},
         db=FakeDatabase(),
         secrets=object(),
-        reload_scheduler=lambda: None,
+        reload_scheduler=_reload_noop,
         check_thread=_successful_check,
     )
     await control._bot.session.close()
@@ -404,3 +462,73 @@ async def test_message_handler_passes_url_to_thread_input() -> None:
 
 async def _successful_check(thread_id: int) -> BumpResult:
     return BumpResult(True, thread_id, 200, 1, {}, None)
+
+
+async def test_database_access_runs_off_event_loop() -> None:
+    loop_thread = threading.get_ident()
+    db = ThreadRecordingDatabase()
+    control = TelegramControl(
+        token="123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi",
+        admin_ids={1},
+        db=db,
+        secrets=FakeSecrets(),
+        reload_scheduler=_reload_noop,
+        check_thread=_successful_check,
+    )
+    await control._bot.session.close()
+    control._bot.session = RecordingBotSession()
+    dispatcher = Dispatcher()
+    dispatcher.include_router(control._router)
+    user = User(id=1, is_bot=False, first_name="Admin")
+
+    async def feed_callback(update_id: int, data: str) -> None:
+        await dispatcher.feed_update(
+            control._bot,
+            Update(
+                update_id=update_id,
+                callback_query=CallbackQuery(
+                    id=str(update_id),
+                    from_user=user,
+                    chat_instance="test",
+                    message=Message(
+                        message_id=101,
+                        date=datetime.now(),
+                        chat=Chat(id=1, type="private"),
+                        from_user=User(id=999, is_bot=True, first_name="Bot"),
+                    ),
+                    data=data,
+                ),
+            ),
+        )
+
+    async def feed_message(update_id: int, text: str) -> None:
+        await dispatcher.feed_update(
+            control._bot,
+            Update(
+                update_id=update_id,
+                message=Message(
+                    message_id=update_id,
+                    date=datetime.now(),
+                    chat=Chat(id=1, type="private"),
+                    from_user=user,
+                    text=text,
+                ),
+            ),
+        )
+
+    try:
+        await feed_message(1, "/start")
+        control._pending[1] = ("token", ())
+        await feed_message(2, "lolz-token")
+        control._pending[1] = ("new_schedule", ("regular", "0", "42", "lolz.live"))
+        await control._schedule_choice(1, 1)
+        await feed_message(3, "06:00")
+        await feed_callback(4, "history:0")
+        await feed_callback(5, "attempt:5:0")
+        await feed_callback(6, "system")
+        await control.notify_window_finished(WindowSummary("06:00", 1, 1, 0, (42,), ()))
+    finally:
+        await control.close()
+
+    assert db.call_threads
+    assert all(thread != loop_thread for thread in db.call_threads)

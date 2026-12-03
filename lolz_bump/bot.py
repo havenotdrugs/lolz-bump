@@ -48,7 +48,7 @@ def thread_url(thread_id: int, domain: str) -> str:
 
 class TelegramControl:
     def __init__(self, token: str, admin_ids: set[int], db: Database, secrets: SecretStore,
-                 reload_scheduler: Callable[[], None], check_thread: Callable[[int], Awaitable[BumpResult]]) -> None:
+                 reload_scheduler: Callable[[], Awaitable[None]], check_thread: Callable[[int], Awaitable[BumpResult]]) -> None:
         self._bot = Bot(token=token)
         self._admins = admin_ids
         self._db = db
@@ -72,7 +72,7 @@ class TelegramControl:
         async def start(message: Message) -> None:
             if not self._admin_message(message):
                 return
-            if self._db.get_encrypted_lolz_token() is None:
+            if await asyncio.to_thread(self._db.get_encrypted_lolz_token) is None:
                 self._pending[message.from_user.id] = ("token", ())
                 await self._show(
                     message.from_user.id,
@@ -166,7 +166,7 @@ class TelegramControl:
             if action == "token":
                 if not value.strip():
                     raise ValueError("Токен не может быть пустым.")
-                self._db.set_encrypted_lolz_token(self._secrets.encrypt(value.strip()))
+                await asyncio.to_thread(self._db.set_encrypted_lolz_token, self._secrets.encrypt(value.strip()))
                 await self._root(user_id, chat_id)
                 return
             if action == "thread_id":
@@ -178,13 +178,13 @@ class TelegramControl:
                 await self._schedule_choice(user_id, chat_id)
                 return
             if action == "template_name":
-                settings = self._db.get_settings()
+                settings = await asyncio.to_thread(self._db.get_settings)
                 name = self._validate_template_name(value, settings)
                 self._pending[user_id] = ("template_schedule_new", (name,))
                 await self._show(user_id, chat_id, "Отправьте HH:MM. Несколько значений — каждое с новой строки.", self._back_keyboard("system"))
                 return
             if action == "template_rename":
-                settings = self._db.get_settings()
+                settings = await asyncio.to_thread(self._db.get_settings)
                 template_id = int(context[0])
                 template = self._find_template(settings, template_id)
                 if template is None:
@@ -194,24 +194,24 @@ class TelegramControl:
                     PostingTemplate(id=item.id, name=name if item.id == template_id else item.name, schedule_times=item.schedule_times)
                     for item in settings.posting_templates
                 ]
-                self._save_settings(settings, posting_templates=templates, reload_scheduler=False)
+                await self._save_settings(settings, posting_templates=templates, reload_scheduler=False)
                 await self._template(user_id, chat_id, template_id)
                 return
             times = validate_schedule_times([line.strip() for line in value.splitlines() if line.strip()], "schedule")
             if not times:
                 raise ValueError("Укажите хотя бы одно время.")
             if action == "template_schedule_new":
-                settings = self._db.get_settings()
+                settings = await asyncio.to_thread(self._db.get_settings)
                 template = PostingTemplate(
                     id=self._next_template_id(settings),
                     name=context[0],
                     schedule_times=times,
                 )
-                self._save_settings(settings, posting_templates=[*settings.posting_templates, template], reload_scheduler=False)
+                await self._save_settings(settings, posting_templates=[*settings.posting_templates, template], reload_scheduler=False)
                 await self._templates(user_id, chat_id, 0)
                 return
             if action == "template_schedule":
-                settings = self._db.get_settings()
+                settings = await asyncio.to_thread(self._db.get_settings)
                 template_id = int(context[0])
                 template = self._find_template(settings, template_id)
                 if template is None:
@@ -224,11 +224,11 @@ class TelegramControl:
                     )
                     for item in settings.posting_templates
                 ]
-                self._save_settings(settings, posting_templates=templates, reload_scheduler=False)
+                await self._save_settings(settings, posting_templates=templates, reload_scheduler=False)
                 await self._template(user_id, chat_id, template_id)
                 return
-            settings = self._db.get_settings()
-            priority, page = self._save_thread_schedule(settings, action, context, times)
+            settings = await asyncio.to_thread(self._db.get_settings)
+            priority, page = await self._save_thread_schedule(settings, action, context, times)
             await self._category(user_id, chat_id, priority, page)
         except (ValueError, TypeError):
             back = "system" if action.startswith("template") else "root"
@@ -251,7 +251,8 @@ class TelegramControl:
         await self._show(user_id, chat_id, "Темы", builder.as_markup())
 
     async def _category(self, user_id: int, chat_id: int, priority: str, page: int) -> None:
-        items = self._db.get_settings().important_threads if priority == "important" else self._db.get_settings().regular_threads
+        settings = await asyncio.to_thread(self._db.get_settings)
+        items = settings.important_threads if priority == "important" else settings.regular_threads
         title = "Важные темы" if priority == "important" else "Обычные темы"
         builder = InlineKeyboardBuilder()
         builder.button(text="Добавить тему", callback_data=f"add:{priority}:{page}")
@@ -263,7 +264,7 @@ class TelegramControl:
         await self._show(user_id, chat_id, title, builder.as_markup())
 
     async def _thread(self, user_id: int, chat_id: int, priority: str, thread_id: int, page: int) -> None:
-        settings = self._db.get_settings()
+        settings = await asyncio.to_thread(self._db.get_settings)
         times = settings.schedule_times_for_thread(thread_id)
         builder = InlineKeyboardBuilder()
         builder.button(text="Задать график поднятия", callback_data=f"schedule:{priority}:{thread_id}:{page}")
@@ -305,7 +306,7 @@ class TelegramControl:
         if pending is None or pending[0] not in {"new_schedule", "schedule"}:
             await self._themes(user_id, chat_id)
             return
-        templates = self._db.get_settings().posting_templates
+        templates = (await asyncio.to_thread(self._db.get_settings)).posting_templates
         builder = InlineKeyboardBuilder()
         for template in templates[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]:
             builder.button(text=f"{template.name}: {', '.join(template.schedule_times)}", callback_data=f"use_template:{template.id}")
@@ -317,17 +318,17 @@ class TelegramControl:
         await self._show(user_id, chat_id, "Выберите шаблон постинга.", builder.as_markup())
 
     async def _delete_thread(self, user_id: int, chat_id: int, priority: str, thread_id: int, page: int) -> None:
-        settings = self._db.get_settings()
+        settings = await asyncio.to_thread(self._db.get_settings)
         overrides = dict(settings.thread_schedule_overrides)
         overrides.pop(thread_id, None)
         domains = dict(settings.thread_domains)
         domains.pop(thread_id, None)
         changes = {"important_threads": [item for item in settings.important_threads if item != thread_id]} if priority == "important" else {"regular_threads": [item for item in settings.regular_threads if item != thread_id]}
-        self._save_settings(settings, thread_schedule_overrides=overrides, thread_domains=domains, **changes)
+        await self._save_settings(settings, thread_schedule_overrides=overrides, thread_domains=domains, **changes)
         await self._category(user_id, chat_id, priority, page)
 
     async def _history(self, user_id: int, chat_id: int, page: int) -> None:
-        items, total = self._db.list_attempts_page(page, PAGE_SIZE)
+        items, total = await asyncio.to_thread(self._db.list_attempts_page, page, PAGE_SIZE)
         builder = InlineKeyboardBuilder()
         for item in items:
             result = "успех" if item["success"] else "ошибка"
@@ -338,7 +339,7 @@ class TelegramControl:
         await self._show(user_id, chat_id, "История поднятий", builder.as_markup())
 
     async def _attempt(self, user_id: int, chat_id: int, attempt_id: int, page: int) -> None:
-        item = self._db.get_attempt(attempt_id)
+        item = await asyncio.to_thread(self._db.get_attempt, attempt_id)
         if item is None:
             await self._history(user_id, chat_id, page)
             return
@@ -356,7 +357,7 @@ class TelegramControl:
         await self._show(user_id, chat_id, "Системные настройки", builder.as_markup())
 
     async def _templates(self, user_id: int, chat_id: int, page: int) -> None:
-        templates = self._db.get_settings().posting_templates
+        templates = (await asyncio.to_thread(self._db.get_settings)).posting_templates
         builder = InlineKeyboardBuilder()
         builder.button(text="Добавить шаблон", callback_data="template_add")
         for template in templates[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]:
@@ -367,7 +368,7 @@ class TelegramControl:
         await self._show(user_id, chat_id, "Шаблоны постинга", builder.as_markup())
 
     async def _template(self, user_id: int, chat_id: int, template_id: int) -> None:
-        template = self._find_template(self._db.get_settings(), template_id)
+        template = self._find_template(await asyncio.to_thread(self._db.get_settings), template_id)
         if template is None:
             await self._templates(user_id, chat_id, 0)
             return
@@ -380,20 +381,20 @@ class TelegramControl:
         await self._show(user_id, chat_id, f"Шаблон: {template.name}\nГрафик:\n" + "\n".join(template.schedule_times), builder.as_markup())
 
     async def _delete_template(self, user_id: int, chat_id: int, template_id: int) -> None:
-        settings = self._db.get_settings()
+        settings = await asyncio.to_thread(self._db.get_settings)
         templates = [template for template in settings.posting_templates if template.id != template_id]
         if len(templates) == len(settings.posting_templates):
             await self._templates(user_id, chat_id, 0)
             return
-        self._save_settings(settings, posting_templates=templates, reload_scheduler=False)
+        await self._save_settings(settings, posting_templates=templates, reload_scheduler=False)
         await self._templates(user_id, chat_id, 0)
 
-    def _save_settings(self, settings: SchedulingSettings, reload_scheduler: bool = True, **changes: object) -> None:
+    async def _save_settings(self, settings: SchedulingSettings, reload_scheduler: bool = True, **changes: object) -> None:
         payload = settings.model_dump()
         payload.update(changes)
-        self._db.save_settings(SchedulingSettings.model_validate(payload))
+        await asyncio.to_thread(self._db.save_settings, SchedulingSettings.model_validate(payload))
         if reload_scheduler:
-            self._reload_scheduler()
+            await self._reload_scheduler()
 
     def _find_template(self, settings: SchedulingSettings, template_id: int) -> PostingTemplate | None:
         return next((template for template in settings.posting_templates if template.id == template_id), None)
@@ -409,7 +410,7 @@ class TelegramControl:
             raise ValueError("duplicate posting template name")
         return name
 
-    def _save_thread_schedule(
+    async def _save_thread_schedule(
         self,
         settings: SchedulingSettings,
         action: str,
@@ -430,7 +431,7 @@ class TelegramControl:
         overrides = dict(settings.thread_schedule_overrides)
         overrides[thread_id] = list(times)
         changes["thread_schedule_overrides"] = overrides
-        self._save_settings(settings, **changes)
+        await self._save_settings(settings, **changes)
         return priority, int(page)
 
     async def _apply_template(self, user_id: int, chat_id: int, template_id: int) -> None:
@@ -438,13 +439,13 @@ class TelegramControl:
         if pending is None or pending[0] not in {"new_schedule", "schedule"}:
             await self._themes(user_id, chat_id)
             return
-        settings = self._db.get_settings()
+        settings = await asyncio.to_thread(self._db.get_settings)
         template = self._find_template(settings, template_id)
         if template is None:
             self._pending[user_id] = pending
             await self._template_choices(user_id, chat_id, 0)
             return
-        priority, page = self._save_thread_schedule(settings, pending[0], pending[1], template.schedule_times)
+        priority, page = await self._save_thread_schedule(settings, pending[0], pending[1], template.schedule_times)
         await self._category(user_id, chat_id, priority, page)
 
     def _pagination(self, builder: InlineKeyboardBuilder, page: int, total: int, prefix: str) -> None:
@@ -460,7 +461,7 @@ class TelegramControl:
 
     async def notify_window_finished(self, summary: WindowSummary) -> None:
         text = f"Окно {summary.schedule_time}: {summary.success_count} успешно, {summary.failed_count} с ошибкой."
-        for chat_id, _ in self._db.list_dashboard_chats(sorted(self._admins)):
+        for chat_id, _ in await asyncio.to_thread(self._db.list_dashboard_chats, sorted(self._admins)):
             try:
                 await self._bot.send_message(chat_id, text)
             except (TelegramBadRequest, TelegramForbiddenError):
@@ -476,7 +477,7 @@ class TelegramControl:
         new_message: bool = False,
     ) -> None:
         if not new_message:
-            dashboard = self._db.get_dashboard_message(user_id)
+            dashboard = await asyncio.to_thread(self._db.get_dashboard_message, user_id)
             if dashboard is not None:
                 try:
                     await self._bot.edit_message_text(text=text, chat_id=dashboard[0], message_id=dashboard[1], reply_markup=keyboard)
@@ -485,4 +486,4 @@ class TelegramControl:
                     if "message is not modified" in str(exc):
                         return
         message = await self._bot.send_message(chat_id, text, reply_markup=keyboard)
-        self._db.set_dashboard_message(user_id, chat_id, message.message_id)
+        await asyncio.to_thread(self._db.set_dashboard_message, user_id, chat_id, message.message_id)

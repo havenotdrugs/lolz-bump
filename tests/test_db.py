@@ -21,8 +21,8 @@ def test_insert_attempt(tmp_path: Path) -> None:
         )
     )
 
-    attempts = db.list_attempts()
-    assert len(attempts) == 1
+    attempts, total = db.list_attempts_page(0, 10)
+    assert total == 1
     assert attempts[0]["thread_id"] == 123
     assert attempts[0]["success"] is True
 

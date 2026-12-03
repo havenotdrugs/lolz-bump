@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
 from pathlib import Path
 
@@ -25,6 +26,20 @@ def parse_admin_ids(value: str | None) -> set[int]:
     return admin_ids
 
 
+async def perform_bump(db: Database, secrets: SecretStore, session: aiohttp.ClientSession, thread_id: int) -> BumpResult:
+    encrypted_token = await asyncio.to_thread(db.get_encrypted_lolz_token)
+    if encrypted_token is None:
+        return BumpResult(False, thread_id, None, 0, None, "LOLZ token is not configured")
+    return await bump_thread(session=session, token=secrets.decrypt(encrypted_token), thread_id=thread_id)
+
+
+async def check_thread(db: Database, secrets: SecretStore, session: aiohttp.ClientSession, thread_id: int) -> BumpResult:
+    encrypted_token = await asyncio.to_thread(db.get_encrypted_lolz_token)
+    if encrypted_token is None:
+        return BumpResult(False, thread_id, None, 0, None, "LOLZ token is not configured")
+    return await get_thread(session=session, token=secrets.decrypt(encrypted_token), thread_id=thread_id)
+
+
 async def run_application() -> None:
     telegram_token = os.getenv("TELEGRAM_BOT_TOKEN")
     if not telegram_token:
@@ -33,27 +48,11 @@ async def run_application() -> None:
     key_path = Path("/secrets/app.key") if Path("/secrets").exists() else Path(".secrets/app.key")
     secrets = SecretStore(key_path)
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
-        async def perform_bump(thread_id: int) -> BumpResult:
-            encrypted_token = db.get_encrypted_lolz_token()
-            if encrypted_token is None:
-                return BumpResult(False, thread_id, None, 0, None, "LOLZ token is not configured")
-            return await bump_thread(
-                session=session,
-                token=secrets.decrypt(encrypted_token),
-                thread_id=thread_id,
-            )
-
-        async def check_thread(thread_id: int) -> BumpResult:
-            encrypted_token = db.get_encrypted_lolz_token()
-            if encrypted_token is None:
-                return BumpResult(False, thread_id, None, 0, None, "LOLZ token is not configured")
-            return await get_thread(session=session, token=secrets.decrypt(encrypted_token), thread_id=thread_id)
-
         controller: SchedulerController | None = None
 
-        def reload_scheduler() -> None:
+        async def reload_scheduler() -> None:
             if controller is not None:
-                controller.reload()
+                await controller.reload()
 
         bot = TelegramControl(
             token=telegram_token,
@@ -61,14 +60,14 @@ async def run_application() -> None:
             db=db,
             secrets=secrets,
             reload_scheduler=reload_scheduler,
-            check_thread=check_thread,
+            check_thread=functools.partial(check_thread, db, secrets, session),
         )
         controller = SchedulerController(
             db=db,
-            bump_func=perform_bump,
+            bump_func=functools.partial(perform_bump, db, secrets, session),
             on_window_finished=bot.notify_window_finished,
         )
-        controller.start()
+        await controller.start()
         try:
             await bot.run()
         finally:

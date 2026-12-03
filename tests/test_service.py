@@ -1,11 +1,26 @@
+import threading
 from pathlib import Path
 
 import pytest
 
-from lolz_bump.db import Database
+from lolz_bump.db import BumpAttemptCreate, Database
 from lolz_bump.lolz_api import BumpResult
 from lolz_bump.service import execute_window
 from lolz_bump.settings import SchedulingSettings
+
+
+class ThreadRecordingDatabase(Database):
+    def __init__(self, path: Path) -> None:
+        super().__init__(path)
+        self.call_threads: list[int] = []
+
+    def get_settings(self) -> SchedulingSettings:
+        self.call_threads.append(threading.get_ident())
+        return super().get_settings()
+
+    def insert_attempt(self, attempt: BumpAttemptCreate) -> None:
+        self.call_threads.append(threading.get_ident())
+        return super().insert_attempt(attempt)
 
 
 @pytest.mark.asyncio
@@ -98,3 +113,24 @@ async def test_execute_window_respects_thread_schedule_overrides(tmp_path: Path)
     assert called == [1, 11, 12]
     assert list(summary.selected_thread_ids) == [1, 11, 12]
     assert list(summary.skipped_thread_ids) == [2, 10]
+
+
+@pytest.mark.asyncio
+async def test_execute_window_writes_history_off_event_loop(tmp_path: Path) -> None:
+    loop_thread = threading.get_ident()
+    db = ThreadRecordingDatabase(tmp_path / "state.db")
+    config = SchedulingSettings(schedule_times=["06:00"], regular_threads=[10])
+
+    async def fake_bump(thread_id: int) -> BumpResult:
+        return BumpResult(True, thread_id, 200, 1, {"ok": True}, None)
+
+    await execute_window(
+        config=config,
+        db=db,
+        bump_func=fake_bump,
+        window_started_at="2026-03-02T06:00:00+03:00",
+        schedule_time="06:00",
+    )
+
+    assert db.call_threads
+    assert all(thread != loop_thread for thread in db.call_threads)

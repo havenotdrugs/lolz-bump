@@ -89,19 +89,6 @@ class Database:
             )
             session.commit()
 
-    def list_attempts(self) -> list[dict[str, object]]:
-        with Session(self._engine) as session:
-            items = session.scalars(select(BumpAttempt).order_by(BumpAttempt.id.asc())).all()
-            return [
-                {
-                    "id": item.id,
-                    "thread_id": item.thread_id,
-                    "success": item.success,
-                    "status_code": item.status_code,
-                }
-                for item in items
-            ]
-
     def list_attempts_page(self, page: int, page_size: int) -> tuple[list[dict[str, object]], int]:
         offset = max(0, page) * page_size
         with Session(self._engine) as session:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Awaitable, Callable
@@ -65,7 +66,8 @@ async def execute_window(
     failed_count = 0
     for planned in selected:
         result = await bump_func(planned.thread_id)
-        db.insert_attempt(
+        await asyncio.to_thread(
+            db.insert_attempt,
             BumpAttemptCreate(
                 window_started_at=window_started_at,
                 thread_id=planned.thread_id,
@@ -73,7 +75,7 @@ async def execute_window(
                 success=result.success,
                 status_code=result.status_code,
                 error_message=result.error_message,
-            )
+            ),
         )
 
         log_method = LOGGER.info if result.success else LOGGER.warning
