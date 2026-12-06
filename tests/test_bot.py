@@ -22,6 +22,7 @@ class FakeDatabase:
     def __init__(self, settings: SchedulingSettings | None = None) -> None:
         self.settings = settings or SchedulingSettings()
         self.encrypted_token: str | None = None
+        self.pending_messages: dict[int, str] = {}
 
     def get_settings(self) -> SchedulingSettings:
         return self.settings
@@ -34,6 +35,15 @@ class FakeDatabase:
 
     def get_encrypted_lolz_token(self) -> str | None:
         return self.encrypted_token
+
+    def set_pending_message(self, thread_id: int, message: str) -> None:
+        self.pending_messages[thread_id] = message
+
+    def get_pending_message(self, thread_id: int) -> str | None:
+        return self.pending_messages.get(thread_id)
+
+    def delete_pending_message(self, thread_id: int) -> None:
+        self.pending_messages.pop(thread_id, None)
 
 
 class ThreadRecordingDatabase:
@@ -633,3 +643,93 @@ async def test_schedule_within_group_interval_is_saved_as_entered() -> None:
 
     assert control._db.settings.thread_schedule_overrides == {42: ["06:00", "18:00"]}
     assert "скорректирован" not in shown[-1]
+
+
+async def test_thread_message_flow_queues_and_cancels() -> None:
+    control = TelegramControl(
+        token="123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi",
+        admin_ids={1},
+        db=FakeDatabase(SchedulingSettings(regular_threads=[42], thread_domains={42: "lolz.live"})),
+        secrets=FakeSecrets(),
+        reload_scheduler=_reload_noop,
+        check_thread=_successful_check,
+        group_info=_group_info_none,
+    )
+    await control._bot.session.close()
+    control._bot.session = RecordingBotSession()
+    dispatcher = Dispatcher()
+    dispatcher.include_router(control._router)
+    user = User(id=1, is_bot=False, first_name="Admin")
+    shown: list[str] = []
+
+    async def show(user_id: int, chat_id: int, text: str, keyboard: object, new_message: bool = False) -> None:
+        shown.append(text)
+
+    control._show = show
+
+    async def feed_callback(update_id: int, data: str) -> None:
+        await dispatcher.feed_update(
+            control._bot,
+            Update(
+                update_id=update_id,
+                callback_query=CallbackQuery(
+                    id=str(update_id),
+                    from_user=user,
+                    chat_instance="test",
+                    message=Message(
+                        message_id=101,
+                        date=datetime.now(),
+                        chat=Chat(id=1, type="private"),
+                        from_user=User(id=999, is_bot=True, first_name="Bot"),
+                    ),
+                    data=data,
+                ),
+            ),
+        )
+
+    async def feed_message(update_id: int, text: str) -> None:
+        await dispatcher.feed_update(
+            control._bot,
+            Update(
+                update_id=update_id,
+                message=Message(
+                    message_id=update_id,
+                    date=datetime.now(),
+                    chat=Chat(id=1, type="private"),
+                    from_user=user,
+                    text=text,
+                ),
+            ),
+        )
+
+    try:
+        await feed_callback(1, "msg:regular:42:0")
+        assert control._pending[1] == ("thread_message", ("regular", "0", "42"))
+        assert "подъёмом темы" in shown[-1]
+
+        await feed_message(2, "Привет, покупай")
+        assert control._db.get_pending_message(42) == "Привет, покупай"
+        assert "Сообщение к подъёму:\nПривет, покупай" in shown[-1]
+
+        await feed_callback(3, "msg_cancel:regular:42:0")
+        assert control._db.get_pending_message(42) is None
+        assert "Сообщение к подъёму" not in shown[-1]
+    finally:
+        await control.close()
+
+
+async def test_deleting_thread_removes_queued_message() -> None:
+    control = object.__new__(TelegramControl)
+    control._db = FakeDatabase(SchedulingSettings(regular_threads=[42], thread_domains={42: "lolz.live"}))
+    control._pending = {}
+    control._reload_scheduler = _reload_noop
+
+    async def show(user_id: int, chat_id: int, text: str, keyboard: object, new_message: bool = False) -> None:
+        pass
+
+    control._show = show
+    control._db.set_pending_message(42, "Привет, покупай")
+
+    await control._delete_thread(1, 1, "regular", 42, 0)
+
+    assert control._db.get_pending_message(42) is None

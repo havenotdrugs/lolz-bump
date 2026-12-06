@@ -9,7 +9,7 @@ import aiohttp
 
 from .bot import TelegramControl
 from .db import Database
-from .lolz_api import BumpResult, bump_thread, get_me, get_thread
+from .lolz_api import BumpResult, bump_thread, get_me, get_thread, post_message
 from .scheduler import SchedulerController
 from .secrets import SecretStore
 from .settings import GroupLimits, group_limits_from_titles
@@ -31,7 +31,17 @@ async def perform_bump(db: Database, secrets: SecretStore, session: aiohttp.Clie
     encrypted_token = await asyncio.to_thread(db.get_encrypted_lolz_token)
     if encrypted_token is None:
         return BumpResult(False, thread_id, None, 0, None, "LOLZ token is not configured")
-    return await bump_thread(session=session, token=secrets.decrypt(encrypted_token), thread_id=thread_id)
+    token = secrets.decrypt(encrypted_token)
+    result = await bump_thread(session=session, token=token, thread_id=thread_id)
+    message = await asyncio.to_thread(db.get_pending_message, thread_id)
+    if message is None:
+        return result
+    post_result = await post_message(session=session, token=token, thread_id=thread_id, message=message)
+    if post_result.success:
+        await asyncio.to_thread(db.delete_pending_message, thread_id)
+    if not result.success:
+        return result
+    return post_result
 
 
 async def check_thread(db: Database, secrets: SecretStore, session: aiohttp.ClientSession, thread_id: int) -> BumpResult:

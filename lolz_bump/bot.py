@@ -143,6 +143,12 @@ class TelegramControl:
             await self._show(user_id, chat_id, "Отправьте новое название шаблона.", self._back_keyboard(f"template:{data[1]}"))
         elif data[:1] == ["template_delete"]:
             await self._delete_template(user_id, chat_id, int(data[1]))
+        elif data[:1] == ["msg"]:
+            self._pending[user_id] = ("thread_message", (data[1], data[3], data[2]))
+            await self._show(user_id, chat_id, "Отправьте текст сообщения. Оно уйдёт вместе со следующим подъёмом темы.", self._back_keyboard(f"thread:{data[1]}:{data[2]}:{data[3]}"))
+        elif data[:1] == ["msg_cancel"]:
+            await asyncio.to_thread(self._db.delete_pending_message, int(data[2]))
+            await self._thread(user_id, chat_id, data[1], int(data[2]), int(data[3]))
         elif data[0] == "add":
             self._pending[user_id] = ("thread_id", (data[1], data[2]))
             await self._show(user_id, chat_id, "Отправьте ID или ссылку на тему.", self._back_keyboard(f"category:{data[1]}:{data[2]}"))
@@ -186,6 +192,13 @@ class TelegramControl:
                     raise ValueError("Тема недоступна для токена.")
                 self._pending[user_id] = ("new_schedule", (context[0], context[1], str(thread_id), thread_domain))
                 await self._schedule_choice(user_id, chat_id)
+                return
+            if action == "thread_message":
+                message = value.strip()
+                if not message:
+                    raise ValueError("Сообщение не может быть пустым.")
+                await asyncio.to_thread(self._db.set_pending_message, int(context[2]), message)
+                await self._thread(user_id, chat_id, context[0], int(context[2]), int(context[1]))
                 return
             if action == "template_name":
                 settings = await asyncio.to_thread(self._db.get_settings)
@@ -286,12 +299,19 @@ class TelegramControl:
     async def _thread(self, user_id: int, chat_id: int, priority: str, thread_id: int, page: int) -> None:
         settings = await asyncio.to_thread(self._db.get_settings)
         times = settings.schedule_times_for_thread(thread_id)
+        queued = await asyncio.to_thread(self._db.get_pending_message, thread_id)
+        text = f"Тема {thread_url(thread_id, settings.thread_domains[thread_id])}\nГрафик:\n" + "\n".join(times)
+        if queued is not None:
+            text += f"\n\nСообщение к подъёму:\n{queued}"
         builder = InlineKeyboardBuilder()
         builder.button(text="Задать график поднятия", callback_data=f"schedule:{priority}:{thread_id}:{page}")
+        builder.button(text="Сообщение к подъёму", callback_data=f"msg:{priority}:{thread_id}:{page}")
+        if queued is not None:
+            builder.button(text="Отменить сообщение", callback_data=f"msg_cancel:{priority}:{thread_id}:{page}")
         builder.button(text="Удалить тему", callback_data=f"delete:{priority}:{thread_id}:{page}")
         builder.button(text="Назад", callback_data=f"category:{priority}:{page}")
         builder.adjust(1)
-        await self._show(user_id, chat_id, f"Тема {thread_url(thread_id, settings.thread_domains[thread_id])}\nГрафик:\n" + "\n".join(times), builder.as_markup())
+        await self._show(user_id, chat_id, text, builder.as_markup())
 
     async def _schedule_choice(self, user_id: int, chat_id: int) -> None:
         pending = self._pending.get(user_id)
@@ -339,6 +359,7 @@ class TelegramControl:
 
     async def _delete_thread(self, user_id: int, chat_id: int, priority: str, thread_id: int, page: int) -> None:
         settings = await asyncio.to_thread(self._db.get_settings)
+        await asyncio.to_thread(self._db.delete_pending_message, thread_id)
         overrides = dict(settings.thread_schedule_overrides)
         overrides.pop(thread_id, None)
         domains = dict(settings.thread_domains)

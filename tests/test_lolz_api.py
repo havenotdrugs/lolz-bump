@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from lolz_bump.lolz_api import BumpResult, bump_thread, get_me, get_thread
+from lolz_bump.lolz_api import BumpResult, bump_thread, get_me, get_thread, post_message
 
 
 class FakeResponse:
@@ -126,3 +126,42 @@ async def test_get_me_returns_none_on_http_error() -> None:
     session = FakeSession([FakeResponse(403)])
 
     assert await get_me(session=session, token="token") is None
+
+
+@pytest.mark.asyncio
+async def test_post_message_creates_post_in_thread() -> None:
+    session = FakeSession([FakeResponse(200, body={"post": {"post_id": 9}})])
+
+    result = await post_message(session=session, token="token", thread_id=42, message="Привет")
+
+    assert result.success is True
+    assert result.status_code == 200
+    assert session.calls[0][0][0].endswith("/posts")
+    assert session.calls[0][1]["json"] == {"post_body": "Привет", "thread_id": 42}
+
+
+@pytest.mark.asyncio
+async def test_post_message_retries_429_then_success() -> None:
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    session = FakeSession([FakeResponse(429, headers={"Retry-After": "3"}), FakeResponse(200, body={})])
+
+    result = await post_message(session=session, token="token", thread_id=42, message="Привет", sleep_func=fake_sleep)
+
+    assert result.success is True
+    assert result.attempts == 2
+    assert sleeps == [3.0]
+
+
+@pytest.mark.asyncio
+async def test_post_message_fails_immediately_on_400() -> None:
+    session = FakeSession([FakeResponse(400)])
+
+    result = await post_message(session=session, token="token", thread_id=42, message="Привет")
+
+    assert result.success is False
+    assert result.status_code == 400
+    assert result.attempts == 1

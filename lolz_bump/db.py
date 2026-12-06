@@ -47,6 +47,13 @@ class DashboardRecord(Base):
     message_id: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
+class PendingMessageRecord(Base):
+    __tablename__ = "pending_messages"
+
+    thread_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+
+
 @dataclass(frozen=True)
 class BumpAttemptCreate:
     window_started_at: str
@@ -184,6 +191,27 @@ class Database:
             if record is None:
                 return None
             return (record.chat_id, record.message_id)
+
+    def set_pending_message(self, thread_id: int, message: str) -> None:
+        with Session(self._engine) as session:
+            record = session.get(PendingMessageRecord, thread_id)
+            if record is None:
+                session.add(PendingMessageRecord(thread_id=thread_id, message=message))
+            else:
+                record.message = message
+            session.commit()
+
+    def get_pending_message(self, thread_id: int) -> str | None:
+        with Session(self._engine) as session:
+            record = session.get(PendingMessageRecord, thread_id)
+            return None if record is None else record.message
+
+    def delete_pending_message(self, thread_id: int) -> None:
+        with Session(self._engine) as session:
+            record = session.get(PendingMessageRecord, thread_id)
+            if record is not None:
+                session.delete(record)
+                session.commit()
 
     def list_dashboard_chats(self, user_ids: list[int]) -> list[tuple[int, int]]:
         if not user_ids:

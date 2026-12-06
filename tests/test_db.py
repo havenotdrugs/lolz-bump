@@ -111,3 +111,18 @@ def test_last_attempt_times_returns_latest_attempt_per_thread(tmp_path: Path) ->
         7: "2026-12-02T06:00:00+03:00",
         8: "2026-11-30T06:00:00+03:00",
     }
+
+
+def test_pending_message_upsert_and_delete(tmp_path: Path) -> None:
+    db = Database(tmp_path / "state.db")
+
+    assert db.get_pending_message(7) is None
+
+    db.set_pending_message(7, "первое")
+    db.set_pending_message(7, "второе")
+
+    assert db.get_pending_message(7) == "второе"
+
+    db.delete_pending_message(7)
+
+    assert db.get_pending_message(7) is None
