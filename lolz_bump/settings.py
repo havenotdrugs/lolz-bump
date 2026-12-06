@@ -28,6 +28,7 @@ class GroupLimits:
     interval_minutes: int | None
     thread_limit: int | None
     group_titles: tuple[str, ...]
+    user_id: int | None = None
 
 
 def group_limits_from_titles(titles: list[str]) -> GroupLimits:
@@ -88,6 +89,7 @@ class SchedulingSettings(BaseModel):
     posting_templates: list[PostingTemplate] = Field(default_factory=list)
     bump_interval_minutes: int | None = None
     thread_limit: int | None = None
+    owner_user_id: int | None = None
 
     @field_validator("important_threads", "regular_threads", mode="before")
     @classmethod

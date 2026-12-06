@@ -23,6 +23,7 @@ class FakeDatabase:
         self.settings = settings or SchedulingSettings()
         self.encrypted_token: str | None = None
         self.pending_messages: dict[int, str] = {}
+        self.one_time_bumps: list[int] = []
 
     def get_settings(self) -> SchedulingSettings:
         return self.settings
@@ -44,6 +45,17 @@ class FakeDatabase:
 
     def delete_pending_message(self, thread_id: int) -> None:
         self.pending_messages.pop(thread_id, None)
+
+    def add_one_time_bump(self, thread_id: int) -> None:
+        if thread_id not in self.one_time_bumps:
+            self.one_time_bumps.append(thread_id)
+
+    def one_time_thread_ids(self) -> list[int]:
+        return list(self.one_time_bumps)
+
+    def remove_one_time_bump(self, thread_id: int) -> None:
+        if thread_id in self.one_time_bumps:
+            self.one_time_bumps.remove(thread_id)
 
 
 class ThreadRecordingDatabase:
@@ -488,6 +500,10 @@ async def _successful_check(thread_id: int) -> BumpResult:
     return BumpResult(True, thread_id, 200, 1, {}, None)
 
 
+async def _owned_thread_check(thread_id: int) -> BumpResult:
+    return BumpResult(True, thread_id, 200, 1, {"thread": {"user_id": 5}}, None)
+
+
 async def test_database_access_runs_off_event_loop() -> None:
     loop_thread = threading.get_ident()
     db = ThreadRecordingDatabase()
@@ -573,7 +589,7 @@ async def test_token_input_fetches_group_limits_and_reports_them() -> None:
     control._show = show
 
     async def fetch_group_info() -> GroupLimits:
-        return GroupLimits(interval_minutes=720, thread_limit=5, group_titles=("Uniq",))
+        return GroupLimits(interval_minutes=720, thread_limit=5, group_titles=("Uniq",), user_id=12593)
 
     control._fetch_group_info = fetch_group_info
 
@@ -581,6 +597,7 @@ async def test_token_input_fetches_group_limits_and_reports_them() -> None:
 
     assert control._db.settings.bump_interval_minutes == 720
     assert control._db.settings.thread_limit == 5
+    assert control._db.settings.owner_user_id == 12593
     assert "Группы: Uniq" in shown[-1]
     assert "раз в 12 ч" in shown[-1]
     assert "до 5 тем за окно" in shown[-1]
@@ -718,6 +735,83 @@ async def test_thread_message_flow_queues_and_cancels() -> None:
         await control.close()
 
 
+async def test_one_time_bump_skip_button_queues_without_message() -> None:
+    control = TelegramControl(
+        token="123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi",
+        admin_ids={1},
+        db=FakeDatabase(SchedulingSettings(owner_user_id=5)),
+        secrets=FakeSecrets(),
+        reload_scheduler=_reload_noop,
+        check_thread=_owned_thread_check,
+        group_info=_group_info_none,
+    )
+    await control._bot.session.close()
+    control._bot.session = RecordingBotSession()
+    dispatcher = Dispatcher()
+    dispatcher.include_router(control._router)
+    user = User(id=1, is_bot=False, first_name="Admin")
+    shown: list[str] = []
+
+    async def show(user_id: int, chat_id: int, text: str, keyboard: object, new_message: bool = False) -> None:
+        shown.append(text)
+
+    control._show = show
+
+    async def feed_callback(update_id: int, data: str) -> None:
+        await dispatcher.feed_update(
+            control._bot,
+            Update(
+                update_id=update_id,
+                callback_query=CallbackQuery(
+                    id=str(update_id),
+                    from_user=user,
+                    chat_instance="test",
+                    message=Message(
+                        message_id=101,
+                        date=datetime.now(),
+                        chat=Chat(id=1, type="private"),
+                        from_user=User(id=999, is_bot=True, first_name="Bot"),
+                    ),
+                    data=data,
+                ),
+            ),
+        )
+
+    async def feed_message(update_id: int, text: str) -> None:
+        await dispatcher.feed_update(
+            control._bot,
+            Update(
+                update_id=update_id,
+                message=Message(
+                    message_id=update_id,
+                    date=datetime.now(),
+                    chat=Chat(id=1, type="private"),
+                    from_user=user,
+                    text=text,
+                ),
+            ),
+        )
+
+    try:
+        await feed_callback(1, "once")
+        await feed_message(2, "42")
+        assert "Отправьте текст сообщения" in shown[-1]
+
+        await feed_callback(3, "once_skip:42")
+        assert control._db.one_time_thread_ids() == [42]
+        assert control._db.get_pending_message(42) is None
+        assert control._pending.get(1) is None
+        assert "поставлена в очередь" in shown[-1]
+        assert "С сообщением" not in shown[-1]
+
+        control._pending[1] = ("one_time_message", ("42",))
+        await feed_callback(4, "once_back")
+        assert control._pending.get(1) is None
+        assert shown[-1] == "Главное меню"
+    finally:
+        await control.close()
+
+
 async def test_deleting_thread_removes_queued_message() -> None:
     control = object.__new__(TelegramControl)
     control._db = FakeDatabase(SchedulingSettings(regular_threads=[42], thread_domains={42: "lolz.live"}))
@@ -733,3 +827,65 @@ async def test_deleting_thread_removes_queued_message() -> None:
     await control._delete_thread(1, 1, "regular", 42, 0)
 
     assert control._db.get_pending_message(42) is None
+
+
+def _one_time_control(db: FakeDatabase, check_payload_user_id: int | None) -> tuple[TelegramControl, list[str]]:
+    control = object.__new__(TelegramControl)
+    control._db = db
+    control._pending = {}
+    control._reload_scheduler = _reload_noop
+    shown: list[str] = []
+
+    async def show(user_id: int, chat_id: int, text: str, keyboard: object, new_message: bool = False) -> None:
+        shown.append(text)
+
+    control._show = show
+
+    async def check_thread(thread_id: int) -> BumpResult:
+        thread_owner = {} if check_payload_user_id is None else {"user_id": check_payload_user_id}
+        return BumpResult(True, thread_id, 200, 1, {"thread": thread_owner}, None)
+
+    control._check_thread = check_thread
+    return control, shown
+
+
+async def test_one_time_bump_flow_queues_thread_with_message() -> None:
+    control, shown = _one_time_control(FakeDatabase(SchedulingSettings(owner_user_id=5)), 5)
+
+    await control._input(1, 1, ("one_time_thread", ()), "https://lolz.live/threads/42/unread")
+
+    assert control._pending[1] == ("one_time_message", ("42",))
+    assert "Отправьте текст сообщения" in shown[-1]
+
+    await control._input(1, 1, ("one_time_message", ("42",)), "Привет, покупай")
+
+    assert control._db.get_pending_message(42) == "Привет, покупай"
+    assert control._db.one_time_thread_ids() == [42]
+    assert "поставлена в очередь" in shown[-1]
+    assert "С сообщением" in shown[-1]
+
+
+async def test_one_time_bump_rejects_foreign_thread() -> None:
+    control, shown = _one_time_control(FakeDatabase(SchedulingSettings(owner_user_id=5)), 999)
+
+    await control._input(1, 1, ("one_time_thread", ()), "42")
+
+    assert "не принадлежит" in shown[-1]
+    assert control._pending.get(1) is None
+    assert control._db.one_time_thread_ids() == []
+
+
+async def test_one_time_bump_resolves_owner_from_group_info_when_missing() -> None:
+    db = FakeDatabase(SchedulingSettings(owner_user_id=None))
+    control, shown = _one_time_control(db, 5)
+
+    async def fetch_group_info() -> GroupLimits:
+        return GroupLimits(interval_minutes=720, thread_limit=5, group_titles=("Uniq",), user_id=5)
+
+    control._fetch_group_info = fetch_group_info
+
+    await control._input(1, 1, ("one_time_thread", ()), "42")
+    await control._input(1, 1, ("one_time_message", ("42",)), "текст")
+
+    assert db.settings.owner_user_id == 5
+    assert db.one_time_thread_ids() == [42]

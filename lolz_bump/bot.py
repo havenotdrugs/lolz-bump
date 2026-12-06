@@ -35,6 +35,10 @@ class ImportantLimitError(ValueError):
         super().__init__(f"important threads exceed {max_important}")
 
 
+class InputError(ValueError):
+    pass
+
+
 def parse_thread_reference(value: str) -> tuple[int, str]:
     reference = value.strip()
     if re.fullmatch(r"[1-9][0-9]*", reference):
@@ -146,6 +150,17 @@ class TelegramControl:
         elif data[:1] == ["msg"]:
             self._pending[user_id] = ("thread_message", (data[1], data[3], data[2]))
             await self._show(user_id, chat_id, "Отправьте текст сообщения. Оно уйдёт вместе со следующим подъёмом темы.", self._back_keyboard(f"thread:{data[1]}:{data[2]}:{data[3]}"))
+        elif data == ["once"]:
+            self._pending[user_id] = ("one_time_thread", ())
+            await self._show(user_id, chat_id, "Отправьте ID или ссылку на тему для одноразового поднятия.", self._back_keyboard("root"))
+        elif data[:1] == ["once_skip"]:
+            self._pending.pop(user_id, None)
+            thread_id = int(data[1])
+            await asyncio.to_thread(self._db.add_one_time_bump, thread_id)
+            await self._root(user_id, chat_id, notice=f"Тема {thread_id} поставлена в очередь на ближайшее поднятие.")
+        elif data == ["once_back"]:
+            self._pending.pop(user_id, None)
+            await self._root(user_id, chat_id)
         elif data[:1] == ["msg_cancel"]:
             await asyncio.to_thread(self._db.delete_pending_message, int(data[2]))
             await self._thread(user_id, chat_id, data[1], int(data[2]), int(data[3]))
@@ -199,6 +214,31 @@ class TelegramControl:
                     raise ValueError("Сообщение не может быть пустым.")
                 await asyncio.to_thread(self._db.set_pending_message, int(context[2]), message)
                 await self._thread(user_id, chat_id, context[0], int(context[2]), int(context[1]))
+                return
+            if action == "one_time_thread":
+                thread_id, _thread_domain = parse_thread_reference(value)
+                access = await self._check_thread(thread_id)
+                if not access.success:
+                    raise InputError("Тема недоступна для токена.")
+                owner_user_id = await self._resolve_owner_user_id()
+                thread_owner = ((access.payload or {}).get("thread") or {}).get("user_id")
+                if owner_user_id is None or thread_owner != owner_user_id:
+                    raise InputError("Тема не принадлежит вашему аккаунту.")
+                self._pending[user_id] = ("one_time_message", (str(thread_id),))
+                builder = InlineKeyboardBuilder()
+                builder.button(text="Без сообщения", callback_data=f"once_skip:{thread_id}")
+                builder.button(text="Назад", callback_data="once_back")
+                builder.adjust(1)
+                await self._show(user_id, chat_id, "Отправьте текст сообщения. Оно уйдёт вместе со следующим подъёмом темы.", builder.as_markup())
+                return
+            if action == "one_time_message":
+                thread_id = int(context[0])
+                message = value.strip()
+                if not message:
+                    raise ValueError("Сообщение не может быть пустым.")
+                await asyncio.to_thread(self._db.set_pending_message, thread_id, message)
+                await asyncio.to_thread(self._db.add_one_time_bump, thread_id)
+                await self._root(user_id, chat_id, notice=f"Тема {thread_id} поставлена в очередь на ближайшее поднятие. С сообщением.")
                 return
             if action == "template_name":
                 settings = await asyncio.to_thread(self._db.get_settings)
@@ -260,6 +300,8 @@ class TelegramControl:
                 f"Важных тем не может быть больше {exc.max_important}: хотя бы один слот должен оставаться для обычных тем.",
                 self._back_keyboard(f"category:{context[0]}:{context[1]}"),
             )
+        except InputError as exc:
+            await self._show(user_id, chat_id, str(exc), self._back_keyboard("root"))
         except (ValueError, TypeError):
             back = "system" if action.startswith("template") else "root"
             await self._show(user_id, chat_id, "Не удалось сохранить значение. Повторите действие.", self._back_keyboard(back))
@@ -267,6 +309,7 @@ class TelegramControl:
     async def _root(self, user_id: int, chat_id: int, new_message: bool = False, notice: str | None = None) -> None:
         builder = InlineKeyboardBuilder()
         builder.button(text="Темы", callback_data="themes")
+        builder.button(text="Одноразовое поднятие", callback_data="once")
         builder.button(text="История", callback_data="history:0")
         builder.button(text="Системные настройки", callback_data="system")
         builder.adjust(1)
@@ -505,6 +548,7 @@ class TelegramControl:
             reload_scheduler=False,
             bump_interval_minutes=limits.interval_minutes,
             thread_limit=limits.thread_limit,
+            owner_user_id=limits.user_id,
         )
         parts = []
         if limits.interval_minutes is not None:
@@ -512,6 +556,14 @@ class TelegramControl:
         if limits.thread_limit is not None:
             parts.append(f"до {limits.thread_limit} тем за окно")
         return f"Токен сохранён.\nГруппы: {', '.join(limits.group_titles)}.\nЛимиты: {', '.join(parts)}."
+
+    async def _resolve_owner_user_id(self) -> int | None:
+        settings = await asyncio.to_thread(self._db.get_settings)
+        if settings.owner_user_id is not None:
+            return settings.owner_user_id
+        await self._apply_group_limits()
+        settings = await asyncio.to_thread(self._db.get_settings)
+        return settings.owner_user_id
 
     async def _apply_template(self, user_id: int, chat_id: int, template_id: int) -> None:
         pending = self._pending.pop(user_id, None)

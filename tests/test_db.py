@@ -126,3 +126,19 @@ def test_pending_message_upsert_and_delete(tmp_path: Path) -> None:
     db.delete_pending_message(7)
 
     assert db.get_pending_message(7) is None
+
+
+def test_one_time_bump_queue_upsert_and_remove(tmp_path: Path) -> None:
+    db = Database(tmp_path / "state.db")
+
+    assert db.one_time_thread_ids() == []
+
+    db.add_one_time_bump(7)
+    db.add_one_time_bump(8)
+    db.add_one_time_bump(7)
+
+    assert db.one_time_thread_ids() == [7, 8]
+
+    db.remove_one_time_bump(7)
+
+    assert db.one_time_thread_ids() == [8]

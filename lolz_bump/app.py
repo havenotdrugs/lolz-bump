@@ -58,9 +58,16 @@ async def fetch_group_info(db: Database, secrets: SecretStore, session: aiohttp.
     payload = await get_me(session=session, token=secrets.decrypt(encrypted_token))
     if payload is None:
         return None
-    groups = (payload.get("user") or {}).get("user_groups") or []
+    user = payload.get("user") or {}
+    groups = user.get("user_groups") or []
     titles = [group.get("user_group_title_en") or "" for group in groups]
-    return group_limits_from_titles(titles)
+    limits = group_limits_from_titles(titles)
+    return GroupLimits(
+        interval_minutes=limits.interval_minutes,
+        thread_limit=limits.thread_limit,
+        group_titles=limits.group_titles,
+        user_id=user.get("user_id"),
+    )
 
 
 async def run_application() -> None:

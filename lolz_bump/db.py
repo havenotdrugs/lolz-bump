@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from sqlalchemy import Boolean, Integer, String, Text, create_engine, func, select
+from sqlalchemy import Boolean, Integer, String, Text, create_engine, func, literal_column, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from .settings import SchedulingSettings
@@ -52,6 +52,12 @@ class PendingMessageRecord(Base):
 
     thread_id: Mapped[int] = mapped_column(Integer, primary_key=True)
     message: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class OneTimeBumpRecord(Base):
+    __tablename__ = "one_time_bumps"
+
+    thread_id: Mapped[int] = mapped_column(Integer, primary_key=True)
 
 
 @dataclass(frozen=True)
@@ -209,6 +215,27 @@ class Database:
     def delete_pending_message(self, thread_id: int) -> None:
         with Session(self._engine) as session:
             record = session.get(PendingMessageRecord, thread_id)
+            if record is not None:
+                session.delete(record)
+                session.commit()
+
+    def add_one_time_bump(self, thread_id: int) -> None:
+        with Session(self._engine) as session:
+            if session.get(OneTimeBumpRecord, thread_id) is None:
+                session.add(OneTimeBumpRecord(thread_id=thread_id))
+                session.commit()
+
+    def one_time_thread_ids(self) -> list[int]:
+        with Session(self._engine) as session:
+            return list(
+                session.scalars(
+                    select(OneTimeBumpRecord.thread_id).order_by(literal_column("rowid"))
+                )
+            )
+
+    def remove_one_time_bump(self, thread_id: int) -> None:
+        with Session(self._engine) as session:
+            record = session.get(OneTimeBumpRecord, thread_id)
             if record is not None:
                 session.delete(record)
                 session.commit()

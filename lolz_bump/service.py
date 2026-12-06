@@ -44,12 +44,14 @@ async def execute_window(
         if config.is_thread_scheduled(thread_id, schedule_time)
     }
     last_bump_times = await asyncio.to_thread(db.last_attempt_times)
+    one_time_thread_ids = await asyncio.to_thread(db.one_time_thread_ids)
     selected = select_threads_for_window(
         important_threads=config.important_threads,
         regular_threads=config.regular_threads,
         active_thread_ids=active_thread_ids,
         thread_limit=config.thread_limit,
         last_bump_times=last_bump_times,
+        one_time_thread_ids=one_time_thread_ids,
     )
     selected_thread_ids = [planned.thread_id for planned in selected]
     skipped_thread_ids = [
@@ -69,6 +71,8 @@ async def execute_window(
     failed_count = 0
     for planned in selected:
         result = await bump_func(planned.thread_id)
+        if result.success and planned.priority is Priority.ONCE:
+            await asyncio.to_thread(db.remove_one_time_bump, planned.thread_id)
         await asyncio.to_thread(
             db.insert_attempt,
             BumpAttemptCreate(

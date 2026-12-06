@@ -83,3 +83,37 @@ def test_selection_without_limit_keeps_legacy_order() -> None:
     )
 
     assert [item.thread_id for item in selected] == [1, 10, 11]
+
+
+def test_selection_puts_one_time_bumps_in_front_of_regulars() -> None:
+    selected = select_threads_for_window(
+        important_threads=[1, 2],
+        regular_threads=[10, 11],
+        active_thread_ids={1, 2, 10, 11},
+        thread_limit=4,
+        last_bump_times={},
+        one_time_thread_ids=[99],
+    )
+
+    assert [(item.thread_id, item.priority) for item in selected] == [
+        (1, Priority.IMPORTANT),
+        (2, Priority.IMPORTANT),
+        (99, Priority.ONCE),
+        (10, Priority.REGULAR),
+    ]
+
+
+def test_selection_without_limit_keeps_one_time_in_front_of_regulars() -> None:
+    selected = select_threads_for_window(
+        important_threads=[1],
+        regular_threads=[10],
+        active_thread_ids={1, 10},
+        thread_limit=None,
+        one_time_thread_ids=[99],
+    )
+
+    assert [(item.thread_id, item.priority) for item in selected] == [
+        (1, Priority.IMPORTANT),
+        (99, Priority.ONCE),
+        (10, Priority.REGULAR),
+    ]

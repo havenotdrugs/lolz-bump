@@ -89,7 +89,12 @@ async def test_bump_callbacks_read_token_off_event_loop(monkeypatch: pytest.Monk
 @pytest.mark.asyncio
 async def test_fetch_group_info_maps_user_groups() -> None:
     session = FakeMeSession(
-        {"user": {"user_groups": [{"user_group_title_en": "Local"}, {"user_group_title_en": "Uniq"}]}}
+        {
+            "user": {
+                "user_id": 12593,
+                "user_groups": [{"user_group_title_en": "Local"}, {"user_group_title_en": "Uniq"}],
+            }
+        }
     )
 
     limits = await app.fetch_group_info(TokenDatabase(), FakeSecrets(), session)
@@ -97,6 +102,7 @@ async def test_fetch_group_info_maps_user_groups() -> None:
     assert limits.interval_minutes == 720
     assert limits.thread_limit == 5
     assert limits.group_titles == ("Local", "Uniq")
+    assert limits.user_id == 12593
     assert session.url.endswith("/users/me")
 
 

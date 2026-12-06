@@ -160,3 +160,48 @@ async def test_execute_window_caps_regulars_by_least_recently_bumped(tmp_path: P
     )
 
     assert list(summary.selected_thread_ids) == [1, 11, 10]
+
+
+@pytest.mark.asyncio
+async def test_execute_window_runs_one_time_bumps_first_and_clears_them(tmp_path: Path) -> None:
+    db = Database(tmp_path / "state.db")
+    config = SchedulingSettings(schedule_times=["06:00"], important_threads=[1], regular_threads=[10])
+    db.add_one_time_bump(99)
+
+    called: list[int] = []
+
+    async def fake_bump(thread_id: int) -> BumpResult:
+        called.append(thread_id)
+        return BumpResult(True, thread_id, 200, 1, {"ok": True}, None)
+
+    summary = await execute_window(
+        config=config,
+        db=db,
+        bump_func=fake_bump,
+        window_started_at="2026-12-03T06:00:00+03:00",
+        schedule_time="06:00",
+    )
+
+    assert called == [1, 99, 10]
+    assert list(summary.selected_thread_ids) == [1, 99, 10]
+    assert db.one_time_thread_ids() == []
+
+
+@pytest.mark.asyncio
+async def test_execute_window_keeps_one_time_bump_when_it_fails(tmp_path: Path) -> None:
+    db = Database(tmp_path / "state.db")
+    config = SchedulingSettings(schedule_times=["06:00"], regular_threads=[10])
+    db.add_one_time_bump(99)
+
+    async def fake_bump(thread_id: int) -> BumpResult:
+        return BumpResult(False, thread_id, 403, 5, None, "request failed with status 403")
+
+    await execute_window(
+        config=config,
+        db=db,
+        bump_func=fake_bump,
+        window_started_at="2026-12-03T06:00:00+03:00",
+        schedule_time="06:00",
+    )
+
+    assert db.one_time_thread_ids() == [99]
